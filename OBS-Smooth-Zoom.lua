@@ -87,8 +87,32 @@ local is_following_mouse = false
 local follow_speed = 0.1
 local follow_smooth_time = 0.1 -- For SmoothDamp
 local follow_dead_zone = 0 -- Pixels
+-- NOTE: the variables below are intentionally GLOBAL (not `local`).
+-- Lua caps a function at 60 upvalues, and on_timer / script_update are already
+-- near that limit, so adding more module-level locals would overflow it.
+follow_offset_x = 0 -- Output-pixel offset of the mouse from the camera center (X)
+follow_offset_y = 0 -- Output-pixel offset of the mouse from the camera center (Y)
 local tracked_mouse_pos = { x = 0, y = 0 } -- For dead zone tracking
 local smoothed_mouse_pos = { x = 0, y = 0 } -- For weighted smoothing
+
+-- Spotlight Mask (global, see note above)
+hotkey_mask_id = nil
+mask_opacity = 75 -- 0..100
+mask_border_radius = 0 -- Rounded-corner radius of the spotlight, in source pixels
+mask_active = false -- A mask is currently displayed
+mask_drawing = false -- We are in selection mode
+mask_dragging = false -- Left button held while selecting (Windows drag mode)
+mask_corner1 = nil -- { x, y } in SOURCE coordinates
+mask_corner2 = nil -- { x, y } in SOURCE coordinates
+mask_canvas_w = 0
+mask_canvas_h = 0
+MASK_GROUP_NAME = "OBS Zoom Spotlight Mask"
+MASK_CORNER_SEGMENTS = 8 -- Rectangles per rounded corner (staircase approximation)
+mask_panel_ids = nil -- Built once: { "top", "bottom", "left", "right", "corner_tl_0", ... }
+mask_sources = {} -- Persistent color sources, created once and reused (keyed by panel id)
+mask_items = {} -- Sceneitems for the panels inside the group (keyed by panel id)
+mask_group_item = nil -- The group sceneitem in the current scene
+mask_built_scene = nil -- Name of the scene the group currently lives in
 local zoom_value = 2
 local zoom_speed = 0.06 -- Deprecated in favor of duration, but kept for compatibility or fallback
 local zoom_duration = 0.5 -- Seconds
@@ -101,6 +125,11 @@ local zoom_blur_inactive_radius = 2.0
 
 local use_motion_blur = false
 local motion_blur_intensity = 1.0
+-- Speed-dependent motion blur state (global to avoid on_timer upvalue overflow)
+motion_blur_threshold = 6 -- On-screen px/frame the camera must exceed before any blur
+motion_blur_radius_cur = 0 -- Smoothed current blur radius
+velocity_motion_blur = { val = 0 } -- SmoothDamp state for the radius
+motion_blur_angle_cur = 0 -- Last travel direction (degrees, 0..360) for Directional blur
 
 local allow_all_sources = false
 local use_monitor_override = false
@@ -1016,9 +1045,16 @@ function get_target_position(zoom, mouse)
     }
 
     -- New offset for the crop/pad filter is whereever we clicked minus half the size, so that the clicked point because the new center
+    -- The follow offset shifts the camera so the mouse no longer sits dead-center.
+    -- It is expressed in OUTPUT (canvas) pixels, so we divide by the zoom factor to convert it into source pixels.
+    -- Positive X -> mouse appears to the right of center, positive Y -> mouse appears below center.
+    local zoom_to = zoom.zoom_to or 1
+    if zoom_to == 0 then zoom_to = 1 end
+    local off_x = follow_offset_x / zoom_to
+    local off_y = follow_offset_y / zoom_to
     local pos = {
-        x = mouse.x - new_size.width * 0.5,
-        y = mouse.y - new_size.height * 0.5
+        x = mouse.x - new_size.width * 0.5 - off_x,
+        y = mouse.y - new_size.height * 0.5 - off_y
     }
 
     -- Create the full crop results
@@ -1034,6 +1070,425 @@ function get_target_position(zoom, mouse)
     crop.y = math.floor(clamp(0, (zoom.source_size.height - new_size.height), crop.y))
 
     return { crop = crop, raw_center = mouse, clamped_center = { x = math.floor(crop.x + crop.w * 0.5), y = math.floor(crop.y + crop.h * 0.5) } }
+end
+
+----------------------------------------------------------
+-- Spotlight Mask
+-- Press the hotkey, drag a rectangle with the mouse, and everything
+-- outside that rectangle is dimmed using 4 black overlay strips.
+----------------------------------------------------------
+
+---
+-- Convert a desktop/monitor mouse position into SOURCE-space coordinates
+-- (the same space the zoom crop filter works in). This is what "gluing" the
+-- mask to the source needs: the rectangle stays fixed on the source content
+-- and is re-projected onto the canvas every frame, so it zooms and pans with it.
+-- Returns nil if we cannot determine the mapping.
+function screen_to_source(mouse)
+    if not monitor_info then
+        monitor_info = get_monitor_info(source)
+    end
+    if not monitor_info then
+        return nil
+    end
+
+    -- Mouse relative to the monitor top-left (same logic as get_target_position)
+    local mx = mouse.x - monitor_info.x
+    local my = mouse.y - monitor_info.y
+
+    mx = mx - zoom_info.source_crop_filter.x
+    my = my - zoom_info.source_crop_filter.y
+
+    if monitor_info.scale_x and monitor_info.scale_y and monitor_info.scale_x > 0 then
+        mx = mx * monitor_info.scale_x
+        my = my * monitor_info.scale_y
+    end
+
+    return { x = mx, y = my }
+end
+
+---
+-- Current visible source region (x, y, w, h) in source pixels, plus source size.
+-- When zoomed this is the crop window that is currently scaled to fill the canvas.
+function mask_get_view()
+    local sw = zoom_info.source_size.width
+    local sh = zoom_info.source_size.height
+    if not sw or sw == 0 then sw = (monitor_info and monitor_info.width) or mask_canvas_w end
+    if not sh or sh == 0 then sh = (monitor_info and monitor_info.height) or mask_canvas_h end
+
+    local cx, cy, cw, ch = 0, 0, sw, sh
+    if zoom_state ~= ZoomState.None and crop_filter_info and crop_filter_info.w > 0 and crop_filter_info.h > 0 then
+        cx = crop_filter_info.x
+        cy = crop_filter_info.y
+        cw = crop_filter_info.w
+        ch = crop_filter_info.h
+    end
+    return sw, sh, cx, cy, cw, ch
+end
+
+---
+-- Compute the OBS color integer (0xAABBGGRR) for solid black at the current opacity.
+function mask_color_value()
+    local a = math.floor(clamp(0, 255, (mask_opacity / 100) * 255))
+    return a * 16777216 -- alpha in the top byte, RGB = 0 (black)
+end
+
+---
+-- Build the list of panel ids once: 4 edges + N rectangles per rounded corner.
+function build_mask_panel_ids()
+    local ids = { "top", "bottom", "left", "right" }
+    for _, c in ipairs({ "tl", "tr", "bl", "br" }) do
+        for i = 0, MASK_CORNER_SEGMENTS - 1 do
+            ids[#ids + 1] = "corner_" .. c .. "_" .. i
+        end
+    end
+    return ids
+end
+
+---
+-- Refresh the colour of every (already created) panel source to match the opacity.
+function update_mask_color()
+    if not mask_panel_ids then return end
+    local color = mask_color_value()
+    for _, id in ipairs(mask_panel_ids) do
+        local src = mask_sources[id]
+        if src ~= nil then
+            local s = obs.obs_source_get_settings(src)
+            obs.obs_data_set_int(s, "color", color)
+            obs.obs_source_update(src, s)
+            obs.obs_data_release(s)
+        end
+    end
+end
+
+---
+-- Remove the group (and its child items) from its scene, keeping the colour
+-- sources alive so they can be reused when the group is rebuilt.
+function mask_remove_group()
+    if mask_group_item ~= nil then
+        obs.obs_sceneitem_remove(mask_group_item)
+        mask_group_item = nil
+    end
+    mask_items = {}
+    mask_built_scene = nil
+end
+
+---
+-- Create the colour sources (once) and the group for the current scene, reusing
+-- whatever already exists. Returns true if the group is ready.
+function ensure_mask_built()
+    if not mask_panel_ids then mask_panel_ids = build_mask_panel_ids() end
+
+    local scene_source = obs.obs_frontend_get_current_scene()
+    if not scene_source then return false end
+    local scene = obs.obs_scene_from_source(scene_source)
+    if not scene then
+        obs.obs_source_release(scene_source)
+        return false
+    end
+    local scene_name = obs.obs_source_get_name(scene_source)
+
+    -- Always keep the canvas size current
+    local ovi = obs.obs_video_info()
+    if obs.obs_get_video_info(ovi) then
+        mask_canvas_w = ovi.base_width
+        mask_canvas_h = ovi.base_height
+    end
+
+    -- Already built in this scene -> reuse as-is (no recreation)
+    if mask_group_item ~= nil and mask_built_scene == scene_name then
+        obs.obs_source_release(scene_source)
+        return true
+    end
+
+    -- Scene changed since last build -> drop the stale group, keep the sources
+    if mask_group_item ~= nil then
+        mask_remove_group()
+    end
+
+    local color = mask_color_value()
+
+    -- Create the persistent 1x1 colour sources only the first time
+    for _, id in ipairs(mask_panel_ids) do
+        if mask_sources[id] == nil then
+            local name = "obs-zoom-mask-" .. id
+            local existing = obs.obs_get_source_by_name(name)
+            if existing then obs.obs_source_release(existing) end
+
+            local s = obs.obs_data_create()
+            obs.obs_data_set_int(s, "width", 1)
+            obs.obs_data_set_int(s, "height", 1)
+            obs.obs_data_set_int(s, "color", color)
+            local src = obs.obs_source_create_private("color_source_v3", name, s)
+            if src == nil then
+                src = obs.obs_source_create_private("color_source", name, s)
+            end
+            obs.obs_data_release(s)
+            mask_sources[id] = src
+        end
+    end
+
+    -- Create the group and add every panel into it (fall back to the scene if
+    -- the group API is unavailable on this OBS build)
+    mask_group_item = obs.obs_scene_add_group(scene, MASK_GROUP_NAME)
+    local target_scene = scene
+    if mask_group_item ~= nil then
+        local gsrc = obs.obs_sceneitem_get_source(mask_group_item)
+        local gscene = obs.obs_group_from_source(gsrc)
+        if gscene ~= nil then target_scene = gscene end
+    end
+
+    for _, id in ipairs(mask_panel_ids) do
+        local src = mask_sources[id]
+        if src ~= nil then
+            local item = obs.obs_scene_add(target_scene, src)
+            if item ~= nil then
+                obs.obs_sceneitem_set_visible(item, false)
+            end
+            mask_items[id] = item
+        end
+    end
+
+    if mask_group_item ~= nil then
+        obs.obs_sceneitem_set_order(mask_group_item, obs.OBS_ORDER_MOVE_TOP)
+        -- Normalize the group transform so panel canvas coordinates map directly
+        local p0 = obs.vec2(); p0.x = 0; p0.y = 0
+        obs.obs_sceneitem_set_pos(mask_group_item, p0)
+        local s1 = obs.vec2(); s1.x = 1; s1.y = 1
+        obs.obs_sceneitem_set_scale(mask_group_item, s1)
+        obs.obs_sceneitem_set_rot(mask_group_item, 0)
+    end
+
+    mask_built_scene = scene_name
+    obs.obs_source_release(scene_source)
+    return true
+end
+
+---
+-- Make the (already built) mask visible.
+function show_mask()
+    if not ensure_mask_built() then return false end
+    if mask_group_item ~= nil then
+        obs.obs_sceneitem_set_visible(mask_group_item, true)
+    end
+    return true
+end
+
+---
+-- Hide the mask without destroying it, so it can be reused next time.
+function hide_mask()
+    if mask_group_item ~= nil then
+        obs.obs_sceneitem_set_visible(mask_group_item, false)
+    else
+        -- No group (fallback): hide each panel individually
+        for _, id in ipairs(mask_panel_ids or {}) do
+            if mask_items[id] then obs.obs_sceneitem_set_visible(mask_items[id], false) end
+        end
+    end
+    mask_active = false
+    mask_drawing = false
+    mask_dragging = false
+    maybe_stop_timer()
+end
+
+---
+-- Fully tear everything down (used on unload).
+function destroy_mask()
+    mask_remove_group()
+    for _, id in ipairs(mask_panel_ids or {}) do
+        if mask_sources[id] then
+            obs.obs_source_release(mask_sources[id])
+            mask_sources[id] = nil
+        end
+    end
+    mask_sources = {}
+    mask_active = false
+    mask_drawing = false
+    mask_dragging = false
+    mask_corner1 = nil
+    mask_corner2 = nil
+    maybe_stop_timer()
+end
+
+---
+-- Position/size a single dim strip (the color sources are 1x1 so scale == pixels).
+function set_mask_item(item, x, y, w, h)
+    if not item then return end
+    if w <= 0 or h <= 0 then
+        obs.obs_sceneitem_set_visible(item, false)
+        return
+    end
+
+    obs.obs_sceneitem_set_visible(item, true)
+
+    local pos = obs.vec2()
+    pos.x = x
+    pos.y = y
+    obs.obs_sceneitem_set_pos(item, pos)
+
+    local scale = obs.vec2()
+    scale.x = w
+    scale.y = h
+    obs.obs_sceneitem_set_scale(item, scale)
+end
+
+---
+-- Lay out the dim panels. The rectangle is stored in SOURCE coordinates; we
+-- build the "everything outside the rounded rect" panels in source space,
+-- intersect them with the visible crop window, then project onto the canvas.
+-- Because the crop window changes while zooming / following the mouse, the mask
+-- automatically zooms and pans together with the source content.
+function layout_mask()
+    if not mask_corner1 or not mask_corner2 then return end
+    if mask_canvas_w == 0 or mask_canvas_h == 0 then return end
+    if not mask_panel_ids then return end
+
+    local sw, sh, cx, cy, cw, ch = mask_get_view()
+    if cw <= 0 or ch <= 0 then return end
+
+    -- Selected rectangle in source pixels, clamped to the source bounds
+    local rx = clamp(0, sw, math.min(mask_corner1.x, mask_corner2.x))
+    local ry = clamp(0, sh, math.min(mask_corner1.y, mask_corner2.y))
+    local rx2 = clamp(0, sw, math.max(mask_corner1.x, mask_corner2.x))
+    local ry2 = clamp(0, sh, math.max(mask_corner1.y, mask_corner2.y))
+
+    -- Corner radius, clamped so it never exceeds half of either side
+    local r = clamp(0, math.min((rx2 - rx) / 2, (ry2 - ry) / 2), mask_border_radius)
+
+    -- The group is normally at the origin, but read its transform anyway so the
+    -- projection stays correct even if it gets moved/scaled.
+    local gx, gy, gsx, gsy = 0, 0, 1, 1
+    if mask_group_item ~= nil then
+        local gp = obs.vec2(); obs.obs_sceneitem_get_pos(mask_group_item, gp)
+        local gs = obs.vec2(); obs.obs_sceneitem_get_scale(mask_group_item, gs)
+        gx, gy = gp.x, gp.y
+        if gs.x ~= 0 then gsx = gs.x end
+        if gs.y ~= 0 then gsy = gs.y end
+    end
+
+    -- Source-space rectangles for each panel (edges cover everything outside the
+    -- rect; corner notches dim the square corners that the rounding cuts away)
+    local rects = {
+        top    = { 0, 0, sw, ry },
+        bottom = { 0, ry2, sw, sh - ry2 },
+        left   = { 0, ry, rx, ry2 - ry },
+        right  = { rx2, ry, sw - rx2, ry2 - ry },
+    }
+
+    if r > 0 then
+        local step = r / MASK_CORNER_SEGMENTS
+        for i = 0, MASK_CORNER_SEGMENTS - 1 do
+            -- Width of the dim notch for this horizontal slab (midpoint of the arc)
+            local dy = r - (i + 0.5) * step
+            local wseg = r - math.sqrt(math.max(0, r * r - dy * dy))
+            local y_top = ry + i * step
+            local y_bot = ry2 - (i + 1) * step
+            rects["corner_tl_" .. i] = { rx, y_top, wseg, step }
+            rects["corner_tr_" .. i] = { rx2 - wseg, y_top, wseg, step }
+            rects["corner_bl_" .. i] = { rx, y_bot, wseg, step }
+            rects["corner_br_" .. i] = { rx2 - wseg, y_bot, wseg, step }
+        end
+    end
+
+    for _, id in ipairs(mask_panel_ids) do
+        local rr = rects[id]
+        local item = mask_items[id]
+        if rr == nil then
+            if item then obs.obs_sceneitem_set_visible(item, false) end
+        else
+            local x, y, w, h = rr[1], rr[2], rr[3], rr[4]
+            -- Intersect the panel with the visible crop window (source space)
+            local ix = math.max(x, cx)
+            local iy = math.max(y, cy)
+            local ix2 = math.min(x + w, cx + cw)
+            local iy2 = math.min(y + h, cy + ch)
+            local iw = ix2 - ix
+            local ih = iy2 - iy
+
+            if iw <= 0 or ih <= 0 or w <= 0 or h <= 0 then
+                if item then obs.obs_sceneitem_set_visible(item, false) end
+            else
+                -- Project from source space onto the canvas, then into group-local space
+                local cax = (ix - cx) / cw * mask_canvas_w
+                local cay = (iy - cy) / ch * mask_canvas_h
+                local caw = iw / cw * mask_canvas_w
+                local cah = ih / ch * mask_canvas_h
+                set_mask_item(item, (cax - gx) / gsx, (cay - gy) / gsy, caw / gsx, cah / gsy)
+            end
+        end
+    end
+end
+
+---
+-- Stop the per-frame timer if nothing (zoom / cursor / mask) still needs it.
+-- An active mask keeps the timer alive because it is re-projected onto the
+-- canvas every frame so it tracks the zoom/pan of the source.
+function maybe_stop_timer()
+    if not is_timer_running then return end
+    if zoom_state ~= ZoomState.None then return end
+    if cursor_source_name ~= "" or cursor_pointer_source_name ~= "" then return end
+    if mask_drawing or mask_active then return end
+    is_timer_running = false
+    obs.timer_remove(on_timer)
+end
+
+---
+-- Ensure the per-frame timer is running (used by mask selection).
+function ensure_mask_timer()
+    if not is_timer_running then
+        is_timer_running = true
+        obs.timer_add(on_timer, 1)
+        get_dt()
+    end
+end
+
+function on_toggle_mask(pressed)
+    if not pressed then return end
+
+    -- If a finished mask is showing, the hotkey hides it (kept for reuse)
+    if mask_active and not mask_drawing then
+        hide_mask()
+        log("Mask hidden")
+        return
+    end
+
+    -- Make sure we can actually map the mouse onto the source before starting
+    local sp = screen_to_source(get_mouse_pos())
+    if not sp then
+        obs.script_log(obs.OBS_LOG_WARNING,
+            "Spotlight Mask: could not map the mouse to the source.\n" ..
+            "Select a display-capture 'Zoom Source' or enable 'Manual Source Override' with the correct monitor values.")
+        return
+    end
+
+    if click_detection_available then
+        -- Windows: press hotkey, then hold left mouse button and drag a rectangle
+        if mask_drawing then
+            hide_mask() -- cancel an in-progress selection
+            log("Mask selection cancelled")
+        else
+            mask_drawing = true
+            mask_dragging = false
+            ensure_mask_timer()
+            log("Mask: hold the left mouse button and drag to select the spotlight area")
+        end
+    else
+        -- Fallback (no click detection): press once for the first corner, again for the second
+        if not mask_drawing then
+            mask_corner1 = sp
+            mask_corner2 = sp
+            mask_drawing = true
+            ensure_mask_timer()
+            log("Mask: move the mouse and press the hotkey again to set the opposite corner")
+        else
+            mask_corner2 = sp
+            mask_drawing = false
+            mask_active = true
+            show_mask()
+            layout_mask()
+            log("Mask set")
+        end
+    end
 end
 
 function on_toggle_follow(pressed)
@@ -1122,6 +1577,48 @@ end
 
 function on_timer()
     local dt = get_dt()
+
+    -- 0. Spotlight Mask
+    if mask_drawing then
+        if click_detection_available then
+            -- Windows drag mode: rubber-band the rectangle while the left button is held
+            local state = ffi.C.GetAsyncKeyState(0x01)
+            local is_down = (bit.band(state, 0x8000) ~= 0)
+            local sp = screen_to_source(get_mouse_pos())
+
+            if not mask_dragging then
+                if is_down and sp then
+                    mask_dragging = true
+                    mask_active = true
+                    mask_corner1 = sp
+                    mask_corner2 = sp
+                    show_mask()
+                end
+            else
+                if sp then
+                    mask_corner2 = sp
+                end
+                if not is_down then
+                    -- Button released -> finalize the selection
+                    mask_dragging = false
+                    mask_drawing = false
+                    log("Mask set")
+                end
+            end
+        else
+            -- Fallback two-press mode: live-preview the second corner at the cursor
+            if mask_corner1 then
+                local sp = screen_to_source(get_mouse_pos())
+                if sp then
+                    mask_corner2 = sp
+                    if not mask_active then
+                        mask_active = true
+                        show_mask()
+                    end
+                end
+            end
+        end
+    end
 
     -- 1. Smooth Cursor Tracking (Always runs if a cursor is configured)
     if (cursor_source_name ~= "" and cursor_sceneitem ~= nil) or 
@@ -1424,37 +1921,53 @@ function on_timer()
              end
         end
 
-        -- 4. Update Motion Blur (Independent)
+        -- 4. Update Motion Blur (speed-dependent radius + travel-direction angle)
         if use_motion_blur and motion_blur_filter ~= nil then
-            local m_radius = 0
+            local target_radius = 0
+
             if not is_zooming then
-                -- Calculate velocity based on camera movement
+                -- Camera movement this frame, in source pixels
                 local cam_dx = crop_filter_info.x - last_camera_x
-                local cam_dy = crop_filter_info.y - last_camera_y 
-                local current_speed = math.sqrt(cam_dx*cam_dx + cam_dy*cam_dy)
-                
-                if current_speed > 1.0 then
-                    m_radius = math.min(10, current_speed * motion_blur_intensity * 0.5)
-                    local m_angle = math.deg(math.atan2(cam_dy, cam_dx))
-                    
-                    if m_radius > 0.5 then
-                        if motion_blur_settings == nil then motion_blur_settings = obs.obs_source_get_settings(motion_blur_filter) end
-                        obs.obs_data_set_double(motion_blur_settings, "radius", m_radius)
-                        obs.obs_data_set_double(motion_blur_settings, "angle", m_angle)
-                        obs.obs_source_update(motion_blur_filter, motion_blur_settings)
-                    end
-                else
-                     -- Reset radius if speed is low
-                     if motion_blur_settings == nil then motion_blur_settings = obs.obs_source_get_settings(motion_blur_filter) end
-                     obs.obs_data_set_double(motion_blur_settings, "radius", 0)
-                     obs.obs_source_update(motion_blur_filter, motion_blur_settings)
+                local cam_dy = crop_filter_info.y - last_camera_y
+                local dist = math.sqrt(cam_dx * cam_dx + cam_dy * cam_dy)
+
+                -- Track the direction of travel so a Directional Composite Blur points
+                -- along the motion. Keep the previous angle while standing still.
+                -- cam_dy is inverted because source Y grows downward while the blur's
+                -- angle uses Y-up; without this the blur is mirrored vertically.
+                -- Normalized to 0..360 because atan2 returns negatives, which a
+                -- Directional blur's angle slider would clamp away.
+                if dist > 0.001 then
+                    motion_blur_angle_cur = math.deg(math.atan2(-cam_dy, cam_dx)) % 360
+                end
+
+                -- Convert to how far the image actually moves ON SCREEN, normalized
+                -- to a 60 fps frame so the blur amount doesn't depend on the timer rate.
+                local mag = 1.0
+                if crop_filter_info.w > 0 then
+                    mag = zoom_info.source_size.width / crop_filter_info.w
+                end
+                local visual_per_frame = dist * mag * ((1.0 / 60.0) / dt)
+
+                -- Below the threshold there is NO blur; above it the radius scales
+                -- with how fast the camera is moving (so a 1 px nudge stays sharp).
+                if visual_per_frame > motion_blur_threshold then
+                    target_radius = math.min(20, (visual_per_frame - motion_blur_threshold) * 0.5 * motion_blur_intensity)
                 end
             else
-                -- Disable motion blur when zooming to avoid conflict visual noise
-                 if motion_blur_settings == nil then motion_blur_settings = obs.obs_source_get_settings(motion_blur_filter) end
-                 obs.obs_data_set_double(motion_blur_settings, "radius", 0)
-                 obs.obs_source_update(motion_blur_filter, motion_blur_settings)
+                -- No motion blur while zooming
+                motion_blur_radius_cur = 0
+                velocity_motion_blur.val = 0
             end
+
+            -- Ease the radius toward the target so it fades in/out with the speed
+            motion_blur_radius_cur = SmoothDamp(motion_blur_radius_cur, target_radius, velocity_motion_blur, 0.04, 100000, dt)
+
+            if motion_blur_settings == nil then motion_blur_settings = obs.obs_source_get_settings(motion_blur_filter) end
+            obs.obs_data_set_double(motion_blur_settings, "radius", motion_blur_radius_cur)
+            -- Always drive the angle so the Directional blur follows the motion
+            obs.obs_data_set_double(motion_blur_settings, "angle", motion_blur_angle_cur)
+            obs.obs_source_update(motion_blur_filter, motion_blur_settings)
         end
         
         -- Update last camera position for velocity calc
@@ -1487,11 +2000,18 @@ function on_timer()
             end
 
             -- Don't stop timer if smooth cursor is enabled (needs continuous updates)
-            if should_stop_timer and cursor_source_name == "" and cursor_pointer_source_name == "" then
+            -- or while a spotlight mask is being drawn / shown (it tracks the zoom).
+            if should_stop_timer and cursor_source_name == "" and cursor_pointer_source_name == "" and not mask_drawing and not mask_active then
                 is_timer_running = false
                 obs.timer_remove(on_timer)
             end
         end
+    end
+
+    -- Re-project the spotlight mask onto the canvas every frame (after the camera
+    -- has updated crop_filter_info) so it zooms and pans together with the source.
+    if mask_active then
+        layout_mask()
     end
 end
 
@@ -1578,6 +2098,15 @@ function on_frontend_event(event)
         -- TODO: There probably needs to be a way for users to specify what source they want to use in each scene
         -- Scene change can happen before OBS has completely loaded, so we check for that here
         if is_obs_loaded then
+            -- The group lives in the scene we are leaving; drop it (the colour
+            -- sources are kept so they get reused when rebuilt in the new scene)
+            if mask_group_item ~= nil then
+                mask_remove_group()
+                mask_active = false
+                mask_drawing = false
+                mask_dragging = false
+                maybe_stop_timer()
+            end
             refresh_sceneitem(true)
             refresh_cursor_item(cursor_source_name, false)
             refresh_cursor_item(cursor_pointer_source_name, true)
@@ -1757,7 +2286,9 @@ end
 function on_motion_blur_changed(props, p, settings)
     local use_blur = obs.obs_data_get_bool(settings, "use_motion_blur")
     local p_intensity = obs.obs_properties_get(props, "motion_blur_intensity")
+    local p_threshold = obs.obs_properties_get(props, "motion_blur_threshold")
     if p_intensity then obs.obs_property_set_visible(p_intensity, use_blur) end
+    if p_threshold then obs.obs_property_set_visible(p_threshold, use_blur) end
     return true
 end
 
@@ -1873,11 +2404,32 @@ function script_properties(settings)
     obs.obs_property_set_modified_callback(p_smoothness, on_slider_modified)
     
     obs.obs_properties_add_int_slider(grp_follow, "follow_dead_zone", "Dead Zone (Pixels)", 0, 500, 1)
-    
+
+    local p_off_x = obs.obs_properties_add_int_slider(grp_follow, "follow_offset_x", "Follow Offset X (px)", -2000, 2000, 1)
+    obs.obs_property_set_long_description(p_off_x, "Shift the mouse away from the camera center horizontally.\nPositive = mouse sits to the right of center. Measured in output pixels.")
+    local p_off_y = obs.obs_properties_add_int_slider(grp_follow, "follow_offset_y", "Follow Offset Y (px)", -2000, 2000, 1)
+    obs.obs_property_set_long_description(p_off_y, "Shift the mouse away from the camera center vertically.\nPositive = mouse sits below center. Measured in output pixels.")
+
     local follow_outside = obs.obs_properties_add_bool(grp_follow, "follow_outside_bounds", "Follow Outside Source Bounds")
     obs.obs_property_set_long_description(follow_outside, "Continue tracking even when cursor leaves the source region.")
-        
+
     obs.obs_properties_add_group(props, "mouse_follow_settings", "Mouse Follow", obs.OBS_GROUP_NORMAL, grp_follow)
+
+    -- ==========================================================
+    -- SPOTLIGHT MASK
+    -- ==========================================================
+    local grp_mask = obs.obs_properties_create()
+    obs.obs_properties_add_text(grp_mask, "mask_info",
+        "Set a hotkey in OBS Settings > Hotkeys > 'Toggle spotlight mask'.\n" ..
+        (click_detection_available
+            and "Press the hotkey, then hold the LEFT mouse button and drag a rectangle.\nEverything outside it is dimmed. Press the hotkey again to clear."
+            or  "Press the hotkey at one corner, move the mouse, then press it again at the opposite corner.\nPress the hotkey once more to clear."),
+        obs.OBS_TEXT_INFO)
+    local p_mask_opacity = obs.obs_properties_add_int_slider(grp_mask, "mask_opacity", "Dim Opacity (%)", 0, 100, 1)
+    obs.obs_property_set_long_description(p_mask_opacity, "How dark the area outside the rectangle becomes. 100 = fully black.")
+    local p_mask_radius = obs.obs_properties_add_int_slider(grp_mask, "mask_border_radius", "Corner Radius (px)", 0, 400, 1)
+    obs.obs_property_set_long_description(p_mask_radius, "Rounds the corners of the spotlight rectangle. 0 = sharp corners.\nMeasured in source pixels, so it scales with zoom like the rest of the mask.")
+    obs.obs_properties_add_group(props, "mask_settings", "Spotlight Mask", obs.OBS_GROUP_NORMAL, grp_mask)
 
     -- ==========================================================
     -- EFFECTS (BLUR)
@@ -1886,12 +2438,14 @@ function script_properties(settings)
     obs.obs_properties_add_text(grp_effects, "blur_info", "Requires 'Composite Blur' plugin.\nSet up filters named 'Zoom Blur' and 'Motion Blur' manually.", obs.OBS_TEXT_INFO)
     
     local p_use_zoom_blur = obs.obs_properties_add_bool(grp_effects, "use_zoom_blur", "Enable Focal Zoom Blur")
-    local p_zoom_intensity = obs.obs_properties_add_float_slider(grp_effects, "zoom_blur_intensity", "Blur Intensity", 0, 20, 0.5)
+    local p_zoom_intensity = obs.obs_properties_add_float_slider(grp_effects, "zoom_blur_intensity", "Blur Intensity", 0, 20, 0.05)
     local p_zoom_radius = obs.obs_properties_add_float_slider(grp_effects, "zoom_blur_inactive_radius", "Clear Center Radius", 0, 2000, 1)
     obs.obs_property_set_modified_callback(p_use_zoom_blur, on_zoom_blur_changed)
     
     local p_use_motion_blur = obs.obs_properties_add_bool(grp_effects, "use_motion_blur", "Enable Camera Motion Blur")
-    local p_motion_intensity = obs.obs_properties_add_float_slider(grp_effects, "motion_blur_intensity", "Motion Intensity", 0, 20, 0.5)
+    local p_motion_intensity = obs.obs_properties_add_float_slider(grp_effects, "motion_blur_intensity", "Motion Intensity", 0, 20, 0.05)
+    local p_motion_threshold = obs.obs_properties_add_float_slider(grp_effects, "motion_blur_threshold", "Motion Min Speed (px/frame)", 0, 60, 1)
+    obs.obs_property_set_long_description(p_motion_threshold, "How fast the camera must move (on-screen px per frame) before any blur appears.\nHigher = slow movements stay sharp; the blur then scales with speed.")
     obs.obs_property_set_modified_callback(p_use_motion_blur, on_motion_blur_changed)
 
     -- Sync initial visibility
@@ -2012,6 +2566,9 @@ function script_load(settings)
     hotkey_follow_id = obs.obs_hotkey_register_frontend("toggle_follow_hotkey", "Toggle follow mouse during zoom",
         on_toggle_follow)
 
+    hotkey_mask_id = obs.obs_hotkey_register_frontend("toggle_mask_hotkey", "Toggle spotlight mask (dim outside rectangle)",
+        on_toggle_mask)
+
     -- Attempt to reload existing hotkey bindings if we can find any
     local hotkey_save_array = obs.obs_data_get_array(settings, "obs_zoom_to_mouse.hotkey.zoom")
     obs.obs_hotkey_load(hotkey_zoom_id, hotkey_save_array)
@@ -2019,6 +2576,10 @@ function script_load(settings)
 
     hotkey_save_array = obs.obs_data_get_array(settings, "obs_zoom_to_mouse.hotkey.follow")
     obs.obs_hotkey_load(hotkey_follow_id, hotkey_save_array)
+    obs.obs_data_array_release(hotkey_save_array)
+
+    hotkey_save_array = obs.obs_data_get_array(settings, "obs_zoom_to_mouse.hotkey.mask")
+    obs.obs_hotkey_load(hotkey_mask_id, hotkey_save_array)
     obs.obs_data_array_release(hotkey_save_array)
 
     obs.obs_frontend_add_event_callback(on_frontend_event)
@@ -2066,7 +2627,9 @@ function script_unload()
 
         obs.obs_hotkey_unregister(on_toggle_zoom)
         obs.obs_hotkey_unregister(on_toggle_follow)
+        obs.obs_hotkey_unregister(on_toggle_mask)
         obs.obs_frontend_remove_event_callback(on_frontend_event)
+        destroy_mask()
         release_sceneitem()
     end
 
@@ -2094,6 +2657,12 @@ function script_defaults(settings)
     -- obs.obs_data_set_default_double(settings, "follow_speed", 0.25) -- Deprecated
     obs.obs_data_set_default_double(settings, "follow_smooth_time", 0.15)
     obs.obs_data_set_default_int(settings, "follow_dead_zone", 5)
+    obs.obs_data_set_default_int(settings, "follow_offset_x", 0)
+    obs.obs_data_set_default_int(settings, "follow_offset_y", 0)
+
+    -- Spotlight Mask Defaults
+    obs.obs_data_set_default_int(settings, "mask_opacity", 75)
+    obs.obs_data_set_default_int(settings, "mask_border_radius", 0)
     
     -- Animation Defaults
     obs.obs_data_set_default_double(settings, "zoom_value", 2.0)
@@ -2106,6 +2675,7 @@ function script_defaults(settings)
     obs.obs_data_set_default_bool(settings, "start_enabled", true)
     obs.obs_data_set_default_bool(settings, "use_motion_blur", false)
     obs.obs_data_set_default_double(settings, "motion_blur_intensity", 1.0)
+    obs.obs_data_set_default_double(settings, "motion_blur_threshold", 6)
     
     obs.obs_data_set_default_bool(settings, "allow_all_sources", false)
     obs.obs_data_set_default_bool(settings, "use_monitor_override", false)
@@ -2146,6 +2716,12 @@ function script_save(settings)
     if hotkey_follow_id ~= nil then
         local hotkey_save_array = obs.obs_hotkey_save(hotkey_follow_id)
         obs.obs_data_set_array(settings, "obs_zoom_to_mouse.hotkey.follow", hotkey_save_array)
+        obs.obs_data_array_release(hotkey_save_array)
+    end
+
+    if hotkey_mask_id ~= nil then
+        local hotkey_save_array = obs.obs_hotkey_save(hotkey_mask_id)
+        obs.obs_data_set_array(settings, "obs_zoom_to_mouse.hotkey.mask", hotkey_save_array)
         obs.obs_data_array_release(hotkey_save_array)
     end
 end
@@ -2191,7 +2767,15 @@ function script_update(settings)
         follow_smooth_time = p.smt
     end
     follow_dead_zone = obs.obs_data_get_int(settings, "follow_dead_zone")
-    
+    follow_offset_x = obs.obs_data_get_int(settings, "follow_offset_x")
+    follow_offset_y = obs.obs_data_get_int(settings, "follow_offset_y")
+
+    -- Spotlight Mask
+    mask_opacity = obs.obs_data_get_int(settings, "mask_opacity")
+    mask_border_radius = obs.obs_data_get_int(settings, "mask_border_radius")
+    -- Refresh the colour of the (reused) panels to reflect the new opacity
+    update_mask_color()
+
     use_zoom_blur = obs.obs_data_get_bool(settings, "use_zoom_blur")
     zoom_blur_intensity = obs.obs_data_get_double(settings, "zoom_blur_intensity")
     zoom_blur_inactive_radius = obs.obs_data_get_double(settings, "zoom_blur_inactive_radius")
@@ -2200,6 +2784,7 @@ function script_update(settings)
     local start_enabled = obs.obs_data_get_bool(settings, "start_enabled")
     use_motion_blur = obs.obs_data_get_bool(settings, "use_motion_blur")
     motion_blur_intensity = obs.obs_data_get_double(settings, "motion_blur_intensity")
+    motion_blur_threshold = obs.obs_data_get_double(settings, "motion_blur_threshold")
     
     allow_all_sources = obs.obs_data_get_bool(settings, "allow_all_sources")
     use_monitor_override = obs.obs_data_get_bool(settings, "use_monitor_override")
