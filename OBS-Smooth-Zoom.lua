@@ -80,6 +80,8 @@ local x11_mouse = nil
 local osx_lib = nil
 local osx_nsevent = nil
 local osx_mouse_location = nil
+local shcore_lib = nil
+local windows_monitor_api_available = false
 
 local use_auto_follow_mouse = true
 local use_follow_outside_bounds = false
@@ -217,9 +219,41 @@ if ffi.os == "Windows" then
             long x;
             long y;
         } POINT, *LPPOINT;
+        typedef struct {
+            long left;
+            long top;
+            long right;
+            long bottom;
+        } RECT_SCRIPT;
+        typedef struct {
+            unsigned long cbSize;
+            RECT_SCRIPT rcMonitor;
+            RECT_SCRIPT rcWork;
+            unsigned long dwFlags;
+            char szDevice[32];
+        } MONITORINFOEXA_SCRIPT;
+        typedef struct {
+            unsigned long cb;
+            char DeviceName[32];
+            char DeviceString[128];
+            unsigned long StateFlags;
+            char DeviceID[128];
+            char DeviceKey[128];
+        } DISPLAY_DEVICEA_SCRIPT;
+        typedef BOOL (__stdcall *MONITORENUMPROC_SCRIPT)(void*, void*, RECT_SCRIPT*, intptr_t);
+
         BOOL GetCursorPos(LPPOINT);
+        BOOL EnumDisplayMonitors(void*, const RECT_SCRIPT*, MONITORENUMPROC_SCRIPT, intptr_t);
+        BOOL GetMonitorInfoA(void*, MONITORINFOEXA_SCRIPT*);
+        BOOL EnumDisplayDevicesA(const char*, unsigned long, DISPLAY_DEVICEA_SCRIPT*, unsigned long);
+        long GetDpiForMonitor(void*, int, unsigned int*, unsigned int*);
     ]]
     win_point = ffi.new("POINT[1]")
+    windows_monitor_api_available = true
+    local loaded, lib = pcall(ffi.load, "Shcore")
+    if loaded then
+        shcore_lib = lib
+    end
 elseif ffi.os == "Linux" then
     ffi.cdef[[
         typedef unsigned long XID;
@@ -290,6 +324,8 @@ function get_mouse_pos()
             if win_point and ffi.C.GetCursorPos(win_point) ~= 0 then
                 mouse.x = win_point[0].x
                 mouse.y = win_point[0].y
+                debug_log_throttled("cursor-position", 0.5,
+                    string.format("[coordinates] GetCursorPos global=(%d,%d)", mouse.x, mouse.y))
             end
         elseif ffi.os == "Linux" then
             if x11_lib ~= nil and x11_display ~= nil and x11_root ~= nil and x11_mouse ~= nil then
@@ -357,6 +393,26 @@ end
 function log(msg)
     if debug_logs then
         obs.script_log(obs.OBS_LOG_INFO, msg)
+    end
+end
+
+local debug_log_timestamps = {}
+
+-- Avoid flooding the OBS log while still making live coordinate movement observable.
+function debug_log_throttled(key, interval_seconds, message)
+    if not debug_logs then
+        return
+    end
+
+    local now = os.clock()
+    if obs.os_gettime_ns then
+        now = tonumber(obs.os_gettime_ns()) / 1000000000
+    end
+
+    local last = debug_log_timestamps[key] or -math.huge
+    if now - last >= interval_seconds then
+        debug_log_timestamps[key] = now
+        log(message)
     end
 end
 
@@ -479,6 +535,198 @@ function get_dt()
     return dt
 end
 
+local function normalized_monitor_id(value)
+    if value == nil then
+        return ""
+    end
+    return tostring(value):lower()
+end
+
+local function get_source_dimensions(source)
+    if source == nil then
+        return 0, 0
+    end
+
+    local width = tonumber(obs.obs_source_get_base_width(source)) or 0
+    local height = tonumber(obs.obs_source_get_base_height(source)) or 0
+    if width == 0 then
+        width = tonumber(obs.obs_source_get_width(source)) or 0
+    end
+    if height == 0 then
+        height = tonumber(obs.obs_source_get_height(source)) or 0
+    end
+    return width, height
+end
+
+local function build_auto_monitor_info(source, geometry, match_method, selected_name, selected_value)
+    local source_width, source_height = get_source_dimensions(source)
+    local display_width = geometry.right - geometry.left
+    local display_height = geometry.bottom - geometry.top
+
+    if source_width <= 0 then
+        source_width = display_width
+    end
+    if source_height <= 0 then
+        source_height = display_height
+    end
+
+    return {
+        x = geometry.left,
+        y = geometry.top,
+        width = source_width,
+        height = source_height,
+        display_width = display_width,
+        display_height = display_height,
+        scale_x = display_width > 0 and source_width / display_width or 1,
+        scale_y = display_height > 0 and source_height / display_height or 1,
+        dpi_x = geometry.dpi_x or 0,
+        dpi_y = geometry.dpi_y or 0,
+        device_name = geometry.device_name,
+        device_id = geometry.device_id,
+        selected_name = selected_name,
+        selected_value = selected_value,
+        match_method = match_method,
+        auto_scale = true
+    }
+end
+
+-- Match the same stable monitor_id that OBS uses in duplicator-monitor-capture.c.
+-- OBS obtains it from EnumDisplayDevices(..., EDD_GET_DEVICE_INTERFACE_NAME).
+function get_windows_monitor_geometry(selected_monitor_id)
+    if ffi.os ~= "Windows" or not windows_monitor_api_available then
+        return nil
+    end
+
+    local selected = normalized_monitor_id(selected_monitor_id)
+    if selected == "" then
+        return nil
+    end
+
+    local matched = nil
+    local candidates = {}
+    local callback_error = nil
+    local EDD_GET_DEVICE_INTERFACE_NAME = 0x00000001
+
+    local callback = ffi.cast("MONITORENUMPROC_SCRIPT", function(handle, _, rect, _)
+        local ok, err = pcall(function()
+            local monitor = ffi.new("MONITORINFOEXA_SCRIPT")
+            monitor.cbSize = ffi.sizeof("MONITORINFOEXA_SCRIPT")
+            if ffi.C.GetMonitorInfoA(handle, monitor) == 0 then
+                return
+            end
+
+            local device_name = ffi.string(monitor.szDevice)
+            local device = ffi.new("DISPLAY_DEVICEA_SCRIPT")
+            device.cb = ffi.sizeof("DISPLAY_DEVICEA_SCRIPT")
+            local device_id = ""
+            if ffi.C.EnumDisplayDevicesA(device_name, 0, device, EDD_GET_DEVICE_INTERFACE_NAME) ~= 0 then
+                device_id = ffi.string(device.DeviceID)
+            end
+
+            local geometry = {
+                left = tonumber(rect.left),
+                top = tonumber(rect.top),
+                right = tonumber(rect.right),
+                bottom = tonumber(rect.bottom),
+                device_name = device_name,
+                device_id = device_id,
+                dpi_x = 0,
+                dpi_y = 0
+            }
+
+            if shcore_lib ~= nil then
+                local dpi_x = ffi.new("unsigned int[1]")
+                local dpi_y = ffi.new("unsigned int[1]")
+                local dpi_ok, dpi_result = pcall(function()
+                    return shcore_lib.GetDpiForMonitor(handle, 0, dpi_x, dpi_y)
+                end)
+                if dpi_ok and dpi_result == 0 then
+                    geometry.dpi_x = tonumber(dpi_x[0])
+                    geometry.dpi_y = tonumber(dpi_y[0])
+                end
+            end
+
+            table.insert(candidates, geometry)
+            if normalized_monitor_id(device_id) == selected then
+                geometry.match_method = "win32-device-id"
+                matched = geometry
+            elseif normalized_monitor_id(device_name) == selected then
+                -- OBS uses szDevice only when EnumDisplayDevices fails.
+                geometry.match_method = "win32-device-name-fallback"
+                matched = geometry
+            end
+        end)
+
+        if not ok then
+            callback_error = tostring(err)
+        end
+        return matched ~= nil and 0 or 1
+    end)
+
+    local enum_ok, enum_error = pcall(function()
+        return ffi.C.EnumDisplayMonitors(nil, nil, callback, 0)
+    end)
+    callback:free()
+
+    for _, candidate in ipairs(candidates) do
+        log(string.format(
+            "[monitor] Win32 candidate name='%s' id='%s' rect=(%d,%d %dx%d) dpi=(%d,%d)",
+            candidate.device_name or "", candidate.device_id or "", candidate.left, candidate.top,
+            candidate.right - candidate.left, candidate.bottom - candidate.top,
+            candidate.dpi_x or 0, candidate.dpi_y or 0))
+    end
+
+    if not enum_ok then
+        log("[monitor] EnumDisplayMonitors failed: " .. tostring(enum_error))
+    elseif callback_error ~= nil then
+        log("[monitor] Monitor enumeration callback failed: " .. callback_error)
+    end
+
+    return matched
+end
+
+local function parse_display_name_geometry(display_name)
+    if display_name == nil then
+        return nil
+    end
+
+    -- Current OBS format: "Friendly name: WIDTHxHEIGHT @ X,Y". Keep the
+    -- looser legacy patterns as a final cross-platform fallback.
+    local width, height, x, y = display_name:match(
+        "(%d+)%s*x%s*(%d+)%s*@%s*(-?%d+)%s*,%s*(-?%d+)")
+    if width == nil then
+        x, y = display_name:match("(-?%d+)%s*,%s*(-?%d+)")
+        width, height = display_name:match("(%d+)%s*x%s*(%d+)")
+    end
+
+    width = tonumber(width)
+    height = tonumber(height)
+    x = tonumber(x)
+    y = tonumber(y)
+    if width == nil or height == nil or x == nil or y == nil or width <= 0 or height <= 0 then
+        return nil
+    end
+
+    return { left = x, top = y, right = x + width, bottom = y + height }
+end
+
+local function update_monitor_scale_from_source(info, source_width, source_height)
+    if info == nil or not info.auto_scale then
+        return
+    end
+    if source_width <= 0 or source_height <= 0 or info.display_width <= 0 or info.display_height <= 0 then
+        return
+    end
+
+    info.width = source_width
+    info.height = source_height
+    info.scale_x = source_width / info.display_width
+    info.scale_y = source_height / info.display_height
+    log(string.format(
+        "[coordinates] source=(%dx%d) desktop-span=(%dx%d) scale=(%.6f,%.6f)",
+        source_width, source_height, info.display_width, info.display_height, info.scale_x, info.scale_y))
+end
+
 ---
 -- Get the size and position of the monitor so that we know the top-left mouse point
 ---@param source any The OBS source
@@ -490,66 +738,58 @@ function get_monitor_info(source)
     if is_display_capture(source) and not use_monitor_override then
         local dc_info = get_dc_info()
         if dc_info ~= nil then
+            local selected_name = nil
+            local selected_value = nil
+            local settings = obs.obs_source_get_settings(source)
+            if settings ~= nil then
+                if dc_info.prop_type == "string" then
+                    selected_value = obs.obs_data_get_string(settings, dc_info.prop_id)
+                elseif dc_info.prop_type == "int" then
+                    selected_value = obs.obs_data_get_int(settings, dc_info.prop_id)
+                end
+                obs.obs_data_release(settings)
+            end
+
             local props = obs.obs_source_properties(source)
             if props ~= nil then
                 local monitor_id_prop = obs.obs_properties_get(props, dc_info.prop_id)
-                if monitor_id_prop then
-                    local found = nil
-                    local settings = obs.obs_source_get_settings(source)
-                    if settings ~= nil then
-                        local to_match
+                if monitor_id_prop ~= nil then
+                    local item_count = obs.obs_property_list_item_count(monitor_id_prop)
+                    for i = 0, item_count - 1 do
+                        local value
                         if dc_info.prop_type == "string" then
-                            to_match = obs.obs_data_get_string(settings, dc_info.prop_id)
+                            value = obs.obs_property_list_item_string(monitor_id_prop, i)
                         elseif dc_info.prop_type == "int" then
-                            to_match = obs.obs_data_get_int(settings, dc_info.prop_id)
+                            value = obs.obs_property_list_item_int(monitor_id_prop, i)
                         end
 
-                        local item_count = obs.obs_property_list_item_count(monitor_id_prop);
-                        for i = 0, item_count do
-                            local name = obs.obs_property_list_item_name(monitor_id_prop, i)
-                            local value
-                            if dc_info.prop_type == "string" then
-                                value = obs.obs_property_list_item_string(monitor_id_prop, i)
-                            elseif dc_info.prop_type == "int" then
-                                value = obs.obs_property_list_item_int(monitor_id_prop, i)
-                            end
-
-                            if value == to_match then
-                                found = name
-                                break
-                            end
-                        end
-                        obs.obs_data_release(settings)
-                    end
-
-                    -- This works for my machine as the monitor names are given as "U2790B: 3840x2160 @ -1920,0 (Primary Monitor)"
-                    -- I don't know if this holds true for other machines and/or OBS versions
-                    -- TODO: Update this with some custom FFI calls to find the monitor top-left x and y coordinates if it doesn't work for anyone else
-                    -- TODO: Refactor this into something that would work with Windows/Linux/Mac assuming we can't do it like this
-                    if found then
-                        log("Parsing display name: " .. found)
-                        local x, y = found:match("(-?%d+),(-?%d+)")
-                        local width, height = found:match("(%d+)x(%d+)")
-
-                        info = { x = 0, y = 0, width = 0, height = 0 }
-                        info.x = tonumber(x, 10)
-                        info.y = tonumber(y, 10)
-                        info.width = tonumber(width, 10)
-                        info.height = tonumber(height, 10)
-                        info.scale_x = 1
-                        info.scale_y = 1
-                        info.display_width = info.width
-                        info.display_height = info.height
-
-                        log("Parsed the following display information\n" .. format_table(info))
-
-                        if info.width == 0 and info.height == 0 then
-                            info = nil
+                        if value == selected_value then
+                            selected_name = obs.obs_property_list_item_name(monitor_id_prop, i)
+                            break
                         end
                     end
                 end
-
                 obs.obs_properties_destroy(props)
+            end
+
+            log(string.format("[monitor] OBS selected name='%s' internal_value='%s'",
+                tostring(selected_name), tostring(selected_value)))
+
+            if ffi.os == "Windows" and dc_info.prop_id == "monitor_id" then
+                local geometry = get_windows_monitor_geometry(selected_value)
+                if geometry ~= nil then
+                    info = build_auto_monitor_info(source, geometry, geometry.match_method,
+                        selected_name, selected_value)
+                end
+            end
+
+            -- Keep name parsing for non-Windows platforms and as a compatibility fallback.
+            if info == nil and selected_name ~= nil then
+                local geometry = parse_display_name_geometry(selected_name)
+                if geometry ~= nil then
+                    info = build_auto_monitor_info(source, geometry, "display-name-fallback",
+                        selected_name, selected_value)
+                end
             end
         end
     end
@@ -563,11 +803,19 @@ function get_monitor_info(source)
             scale_x = monitor_override_sx,
             scale_y = monitor_override_sy,
             display_width = monitor_override_dw,
-            display_height = monitor_override_dh
+            display_height = monitor_override_dh,
+            match_method = "manual-override",
+            auto_scale = false
         }
     end
 
-    if not info then
+    if info ~= nil then
+        log(string.format(
+            "[monitor] resolved via %s: origin=(%d,%d) source=(%dx%d) desktop-span=(%dx%d) scale=(%.6f,%.6f) dpi=(%d,%d)",
+            info.match_method or "unknown", info.x, info.y, info.width, info.height,
+            info.display_width, info.display_height, info.scale_x, info.scale_y,
+            info.dpi_x or 0, info.dpi_y or 0))
+    else
         log("WARNING: Could not auto calculate zoom source position and size.\n" ..
             "         Try using the 'Set manual source position' option and adding override values")
     end
@@ -841,6 +1089,11 @@ function refresh_sceneitem(find_newest)
             log("Using source size: " .. source_width .. ", " .. source_height)
         end
 
+        -- Win32 desktop coordinates and OBS capture pixels can differ under DPI
+        -- virtualization or capture backends. Derive the conversion from the
+        -- actual source size instead of assuming a 1:1 coordinate space.
+        update_monitor_scale_from_source(monitor_info, source_width, source_height)
+
         -- Convert the current transform into one we can correctly modify for zooming
         -- Ideally the user just has a valid one set and we don't have to change anything because this might not work 100% of the time
         if sceneitem_info.bounds_type == obs.OBS_BOUNDS_NONE then
@@ -977,6 +1230,78 @@ function refresh_sceneitem(find_newest)
 end
 
 ---
+-- Calculate a target without mutating the caller's global mouse state.
+---@param zoom any
+---@param mouse table Global desktop mouse position
+---@param info table|nil Monitor mapping information
+---@return table
+function calculate_target_position(zoom, mouse, info)
+    local global_mouse = {
+        x = tonumber(mouse.x) or 0,
+        y = tonumber(mouse.y) or 0
+    }
+    local origin_x = info and info.x or 0
+    local origin_y = info and info.y or 0
+    local scale_x = info and info.scale_x or 1
+    local scale_y = info and info.scale_y or 1
+
+    -- GetCursorPos and EnumDisplayMonitors both use the OBS process' virtual
+    -- desktop coordinate space. Translate to the selected monitor first, then
+    -- convert to OBS source pixels. Existing crop offsets are already in source
+    -- pixels, so they must be subtracted after scaling.
+    local monitor_local = {
+        x = global_mouse.x - origin_x,
+        y = global_mouse.y - origin_y
+    }
+    local source_local_before_crop = {
+        x = monitor_local.x * scale_x,
+        y = monitor_local.y * scale_y
+    }
+    local source_local = {
+        x = source_local_before_crop.x - zoom.source_crop_filter.x,
+        y = source_local_before_crop.y - zoom.source_crop_filter.y
+    }
+
+    -- Making the crop smaller shows less of the source in the same space,
+    -- which is the zoom effect.
+    local new_size = {
+        width = zoom.source_size.width / zoom.zoom_to,
+        height = zoom.source_size.height / zoom.zoom_to
+    }
+    local crop_before_clamp = {
+        x = source_local.x - new_size.width * 0.5,
+        y = source_local.y - new_size.height * 0.5
+    }
+    local max_crop_x = zoom.source_size.width - new_size.width
+    local max_crop_y = zoom.source_size.height - new_size.height
+    local crop = {
+        x = math.floor(clamp(0, max_crop_x, crop_before_clamp.x)),
+        y = math.floor(clamp(0, max_crop_y, crop_before_clamp.y)),
+        w = new_size.width,
+        h = new_size.height,
+    }
+
+    debug_log_throttled("target-position", 0.5, string.format(
+        "[coordinates] global=(%.2f,%.2f) monitor-origin=(%.2f,%.2f) monitor-local=(%.2f,%.2f) " ..
+        "scale=(%.6f,%.6f) source-local-before-crop=(%.2f,%.2f) crop-filter=(%.2f,%.2f) " ..
+        "source-local=(%.2f,%.2f) crop-before-clamp=(%.2f,%.2f) clamp-max=(%.2f,%.2f) crop-after-clamp=(%d,%d)",
+        global_mouse.x, global_mouse.y, origin_x, origin_y, monitor_local.x, monitor_local.y,
+        scale_x, scale_y, source_local_before_crop.x, source_local_before_crop.y,
+        zoom.source_crop_filter.x, zoom.source_crop_filter.y, source_local.x, source_local.y,
+        crop_before_clamp.x, crop_before_clamp.y, max_crop_x, max_crop_y, crop.x, crop.y))
+
+    return {
+        crop = crop,
+        global_center = global_mouse,
+        raw_center = source_local,
+        clamped_center = {
+            x = math.floor(crop.x + crop.w * 0.5),
+            y = math.floor(crop.y + crop.h * 0.5)
+        }
+    }
+end
+
+---
 -- Get the target position that we will attempt to zoom towards
 ---@param zoom any
 ---@param mouse table|nil Optional mouse position, if nil will call get_mouse_pos()
@@ -985,55 +1310,7 @@ function get_target_position(zoom, mouse)
     if mouse == nil then
         mouse = get_mouse_pos()
     end
-
-    -- If we have monitor information then we can offset the mouse by the top-left of the monitor position
-    -- This is because the display-capture source assumes top-left is 0,0 but the mouse uses the total desktop area,
-    -- so a second monitor might start at x:1920, y:0 for example, so when we click at 1920,0 we want it to look like we clicked 0,0 on the source.
-    if monitor_info then
-        mouse.x = mouse.x - monitor_info.x
-        mouse.y = mouse.y - monitor_info.y
-    end
-
-    -- Now offset the mouse by the crop top-left because if we cropped 100px off of the display clicking at 100,0 should really be the top-left 0,0
-    mouse.x = mouse.x - zoom.source_crop_filter.x
-    mouse.y = mouse.y - zoom.source_crop_filter.y
-
-    -- If the source uses a different scale to the display, apply that now.
-    -- This can happen with cloned sources, where it is cloning a scene that has a full screen display.
-    -- The display will be the full desktop pixel size, but the cloned scene will be scaled down to the canvas,
-    -- so we need to scale down the mouse movement to match
-    if monitor_info and monitor_info.scale_x and monitor_info.scale_y then
-        mouse.x = mouse.x * monitor_info.scale_x
-        mouse.y = mouse.y * monitor_info.scale_y
-    end
-
-    -- Get the new size after we zoom
-    -- Remember that because we are using a crop/pad filter making the size smaller (dividing by zoom) means that we see less of the image
-    -- in the same amount of space making it look bigger (aka zoomed in)
-    local new_size = {
-        width = zoom.source_size.width / zoom.zoom_to,
-        height = zoom.source_size.height / zoom.zoom_to
-    }
-
-    -- New offset for the crop/pad filter is whereever we clicked minus half the size, so that the clicked point because the new center
-    local pos = {
-        x = mouse.x - new_size.width * 0.5,
-        y = mouse.y - new_size.height * 0.5
-    }
-
-    -- Create the full crop results
-    local crop = {
-        x = pos.x,
-        y = pos.y,
-        w = new_size.width,
-        h = new_size.height,
-    }
-
-    -- Keep the zoom in bounds of the source so that we never show something outside that user is trying to hide with existing crop settings
-    crop.x = math.floor(clamp(0, (zoom.source_size.width - new_size.width), crop.x))
-    crop.y = math.floor(clamp(0, (zoom.source_size.height - new_size.height), crop.y))
-
-    return { crop = crop, raw_center = mouse, clamped_center = { x = math.floor(crop.x + crop.w * 0.5), y = math.floor(crop.y + crop.h * 0.5) } }
+    return calculate_target_position(zoom, mouse, monitor_info)
 end
 
 function on_toggle_follow(pressed)
@@ -2169,6 +2446,7 @@ function script_update(settings)
     local old_poll = socket_poll
     local old_use_zoom_blur = use_zoom_blur
     local old_use_motion_blur = use_motion_blur
+    local old_debug_logs = debug_logs
 
     -- Update the settings
     source_name = obs.obs_data_get_string(settings, "source")
@@ -2234,8 +2512,9 @@ function script_update(settings)
         monitor_override_h ~= old_h or
         monitor_override_sx ~= old_sx or
         monitor_override_sy ~= old_sy or
-        monitor_override_w ~= old_dw or
-        monitor_override_h ~= old_dh then
+        monitor_override_dw ~= old_dw or
+        monitor_override_dh ~= old_dh or
+        debug_logs ~= old_debug_logs then
         if is_obs_loaded then
             monitor_info = get_monitor_info(source)
         end
