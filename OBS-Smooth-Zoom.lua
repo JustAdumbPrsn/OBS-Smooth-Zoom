@@ -1120,6 +1120,18 @@ function on_toggle_zoom(pressed)
     end
 end
 
+-- OBS scene handles are opaque SWIG userdata; separate wrappers can refer
+-- to the same scene without comparing equal in Lua.
+local function same_cursor_scene(a, b)
+    local scene_a = obs.obs_sceneitem_get_scene(a)
+    local scene_b = obs.obs_sceneitem_get_scene(b)
+    if not scene_a or not scene_b then return false end
+    local source_a = obs.obs_scene_get_source(scene_a)
+    local source_b = obs.obs_scene_get_source(scene_b)
+    if not source_a or not source_b then return false end
+    return obs.obs_source_get_name(source_a) == obs.obs_source_get_name(source_b)
+end
+
 local function get_smooth_cursor_position(use_pointer)
     -- Calculate position relative to zoom
     local current_zoom = 1.0
@@ -1141,7 +1153,7 @@ local function get_smooth_cursor_position(use_pointer)
     -- use its draw transform to account for scene position and scaling.
     local active_cursor = use_pointer and cursor_pointer_sceneitem or cursor_sceneitem
     if sceneitem and crop_filter_info and active_cursor and
-       obs.obs_sceneitem_get_scene(active_cursor) == obs.obs_sceneitem_get_scene(sceneitem) then
+       same_cursor_scene(active_cursor, sceneitem) then
         local x = cursor_pos.x
         local y = cursor_pos.y
         if monitor_info then
