@@ -1248,6 +1248,36 @@ function on_timer()
         local f_pos = obs.vec2()
         f_pos.x = final_x
         f_pos.y = final_y
+
+        -- Map desktop coordinates into the capture's local pixel space, then
+        -- use its draw transform to account for scene position and scaling.
+        local active_cursor = use_pointer and cursor_pointer_sceneitem or cursor_sceneitem
+        if sceneitem and crop_filter_info and active_cursor and
+           obs.obs_sceneitem_get_scene(active_cursor) == obs.obs_sceneitem_get_scene(sceneitem) then
+            local x = cursor_pos.x
+            local y = cursor_pos.y
+            if monitor_info then
+                x = x - monitor_info.x
+                y = y - monitor_info.y
+            end
+            x = x - zoom_info.source_crop_filter.x
+            y = y - zoom_info.source_crop_filter.y
+            if monitor_info then
+                x = x * (monitor_info.scale_x or 1)
+                y = y * (monitor_info.scale_y or 1)
+            end
+
+            local point = obs.vec3()
+            point.x = x - math.floor(crop_x) + cursor_offset_x
+            point.y = y - math.floor(crop_y) + cursor_offset_y
+            point.z = 0
+            local transform = obs.matrix4()
+            obs.obs_sceneitem_get_draw_transform(sceneitem, transform)
+            local mapped = obs.vec3()
+            obs.vec3_transform(mapped, point, transform)
+            f_pos.x = mapped.x
+            f_pos.y = mapped.y
+        end
         
         local f_scale = obs.vec2()
         f_scale.x = cursor_current_scale * current_zoom * cursor_swap_pulse * dynamic_scale
