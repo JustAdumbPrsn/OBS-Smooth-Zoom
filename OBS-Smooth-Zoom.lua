@@ -1120,6 +1120,55 @@ function on_toggle_zoom(pressed)
     end
 end
 
+local function get_smooth_cursor_position(use_pointer)
+    -- Calculate position relative to zoom
+    local current_zoom = 1.0
+    if zoom_state ~= ZoomState.None and crop_filter_info ~= nil and crop_filter_info.w > 0 then
+        current_zoom = zoom_info.source_size.width / crop_filter_info.w
+    end
+
+    local crop_x = (zoom_state ~= ZoomState.None and crop_filter_info) and crop_filter_info.x or 0
+    local crop_y = (zoom_state ~= ZoomState.None and crop_filter_info) and crop_filter_info.y or 0
+
+    local final_x = (cursor_pos.x - crop_x) * current_zoom + (cursor_offset_x * current_zoom)
+    local final_y = (cursor_pos.y - crop_y) * current_zoom + (cursor_offset_y * current_zoom)
+
+    local f_pos = obs.vec2()
+    f_pos.x = final_x
+    f_pos.y = final_y
+
+    -- Map desktop coordinates into the capture's local pixel space, then
+    -- use its draw transform to account for scene position and scaling.
+    local active_cursor = use_pointer and cursor_pointer_sceneitem or cursor_sceneitem
+    if sceneitem and crop_filter_info and active_cursor and
+       obs.obs_sceneitem_get_scene(active_cursor) == obs.obs_sceneitem_get_scene(sceneitem) then
+        local x = cursor_pos.x
+        local y = cursor_pos.y
+        if monitor_info then
+            x = x - monitor_info.x
+            y = y - monitor_info.y
+        end
+        x = x - zoom_info.source_crop_filter.x
+        y = y - zoom_info.source_crop_filter.y
+        if monitor_info then
+            x = x * (monitor_info.scale_x or 1)
+            y = y * (monitor_info.scale_y or 1)
+        end
+
+        local point = obs.vec3()
+        point.x = x - math.floor(crop_x) + cursor_offset_x
+        point.y = y - math.floor(crop_y) + cursor_offset_y
+        point.z = 0
+        local transform = obs.matrix4()
+        obs.obs_sceneitem_get_draw_transform(sceneitem, transform)
+        local mapped = obs.vec3()
+        obs.vec3_transform(mapped, point, transform)
+        f_pos.x = mapped.x
+        f_pos.y = mapped.y
+    end
+    return f_pos, current_zoom
+end
+
 function on_timer()
     local dt = get_dt()
 
@@ -1233,52 +1282,8 @@ function on_timer()
         end
         cursor_swap_pulse = SmoothDamp(cursor_swap_pulse, 1.0, velocity_cursor_swap, 0.12, 100000, dt)
         
-        -- Calculate position relative to zoom
-        local current_zoom = 1.0
-        if zoom_state ~= ZoomState.None and crop_filter_info ~= nil and crop_filter_info.w > 0 then
-            current_zoom = zoom_info.source_size.width / crop_filter_info.w
-        end
-        
-        local crop_x = (zoom_state ~= ZoomState.None and crop_filter_info) and crop_filter_info.x or 0
-        local crop_y = (zoom_state ~= ZoomState.None and crop_filter_info) and crop_filter_info.y or 0
-        
-        local final_x = (cursor_pos.x - crop_x) * current_zoom + (cursor_offset_x * current_zoom)
-        local final_y = (cursor_pos.y - crop_y) * current_zoom + (cursor_offset_y * current_zoom)
-        
-        local f_pos = obs.vec2()
-        f_pos.x = final_x
-        f_pos.y = final_y
+        local f_pos, current_zoom = get_smooth_cursor_position(use_pointer)
 
-        -- Map desktop coordinates into the capture's local pixel space, then
-        -- use its draw transform to account for scene position and scaling.
-        local active_cursor = use_pointer and cursor_pointer_sceneitem or cursor_sceneitem
-        if sceneitem and crop_filter_info and active_cursor and
-           obs.obs_sceneitem_get_scene(active_cursor) == obs.obs_sceneitem_get_scene(sceneitem) then
-            local x = cursor_pos.x
-            local y = cursor_pos.y
-            if monitor_info then
-                x = x - monitor_info.x
-                y = y - monitor_info.y
-            end
-            x = x - zoom_info.source_crop_filter.x
-            y = y - zoom_info.source_crop_filter.y
-            if monitor_info then
-                x = x * (monitor_info.scale_x or 1)
-                y = y * (monitor_info.scale_y or 1)
-            end
-
-            local point = obs.vec3()
-            point.x = x - math.floor(crop_x) + cursor_offset_x
-            point.y = y - math.floor(crop_y) + cursor_offset_y
-            point.z = 0
-            local transform = obs.matrix4()
-            obs.obs_sceneitem_get_draw_transform(sceneitem, transform)
-            local mapped = obs.vec3()
-            obs.vec3_transform(mapped, point, transform)
-            f_pos.x = mapped.x
-            f_pos.y = mapped.y
-        end
-        
         local f_scale = obs.vec2()
         f_scale.x = cursor_current_scale * current_zoom * cursor_swap_pulse * dynamic_scale
         f_scale.y = cursor_current_scale * current_zoom * cursor_swap_pulse * dynamic_scale
